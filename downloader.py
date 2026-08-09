@@ -9,6 +9,7 @@ the tkinter UI that manages .env for you.
 import os
 import time
 import threading
+import zipfile
 
 import requests
 
@@ -103,28 +104,64 @@ class BeatmapDownloader:
     def _cookies(self):
         return {"osu_session": self.osu_session} if self.osu_session else None
 
-    def _already_exists(self, beatmapset_id):
-        """True when any file in the songs dir already contains this set id."""
-        if not os.path.isdir(self.download_dir):
+    @staticmethod
+    def _is_valid_osz(path):
+        """A .osz is just a ZIP archive — verify it's a real one."""
+        try:
+            return zipfile.is_zipfile(path)
+        except Exception:
             return False
-        return any(str(beatmapset_id) in item for item in os.listdir(self.download_dir))
+
+    @staticmethod
+    def _discard(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
     def download_beatmap(self, beatmapset_id, beatmap_name, log):
         """Download one beatmapset. Returns 'downloaded' | 'exists' | 'failed'."""
         try:
-            if self._already_exists(beatmapset_id):
+            # Scan every file containing this set id: keep valid archives,
+            # delete any corrupt ones (from earlier bugs/expired cookies),
+            # and skip the download only if at least one valid copy remains.
+            matches = []
+            if os.path.isdir(self.download_dir):
+                matches = [f for f in os.listdir(self.download_dir)
+                           if str(beatmapset_id) in f]
+            have_valid = False
+            for name in matches:
+                path = os.path.join(self.download_dir, name)
+                if self._is_valid_osz(path):
+                    have_valid = True
+                else:
+                    log(f"⚠ Corrupt existing file, removing: {name}")
+                    try:
+                        os.remove(path)
+                    except OSError as e:
+                        log(f"✗ Could not delete corrupt file: {e}")
+                        return "failed"
+            if have_valid:
                 log(f"⊘ {beatmap_name}  [Already exists]")
                 return "exists"
 
             url = self.download_url.format(beatmapset_id)
             log(f"↓ Downloading {beatmap_name}...")
 
+            headers = dict(self.headers)
+            headers["Referer"] = f"https://osu.ppy.sh/beatmapsets/{beatmapset_id}"
             response = requests.get(
-                url, headers=self.headers, cookies=self._cookies(),
+                url, headers=headers, cookies=self._cookies(),
                 stream=True, allow_redirects=True, timeout=30,
             )
             if response.status_code != 200:
                 log(f"✗ Failed (status {response.status_code})")
+                return "failed"
+
+            ctype = response.headers.get("Content-Type", "")
+            if "html" in ctype.lower():
+                log("✗ Got an HTML page instead of a map — your osu_session "
+                    "cookie is probably expired. Refresh it in Settings.")
                 return "failed"
 
             os.makedirs(self.download_dir, exist_ok=True)
@@ -135,6 +172,24 @@ class BeatmapDownloader:
                 for chunk in response.iter_content(chunk_size=8192):
                     if chunk:
                         f.write(chunk)
+
+            # validate: expected size (when the server sends it) + real archive
+            expected = response.headers.get("Content-Length")
+            actual = os.path.getsize(filepath)
+            if expected:
+                try:
+                    if actual != int(expected):
+                        log(f"✗ Size mismatch ({actual} of {expected} bytes) — "
+                            "truncated download, discarded")
+                        self._discard(filepath)
+                        return "failed"
+                except ValueError:
+                    pass
+
+            if not self._is_valid_osz(filepath):
+                log("✗ Downloaded file is not a valid map archive — discarded")
+                self._discard(filepath)
+                return "failed"
 
             size_mb = os.path.getsize(filepath) / (1024 * 1024)
             log(f"✓ Saved {os.path.basename(filepath)}  ({size_mb:.2f} MB)")

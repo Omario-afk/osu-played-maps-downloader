@@ -9,6 +9,7 @@ Built with Python + tkinter. Ships as a single-file exe — no Python install ne
 
 - Fetches the full most-played history (paginated until there's nothing left)
 - **Skips maps you already have** — matches by beatmapset ID in the Songs folder, so re-runs are instant
+- **Validates every download** — rejects HTML pages (expired cookie) and truncated files, and automatically replaces corrupt `.osz` files it finds
 - 1-second cooldown between actual downloads (stays polite to the server)
 - Live log with per-map status: `↓ downloading` / `✓ saved` / `⊘ already exists` / `✗ failed`
 - Running counters for downloaded / skipped / failed
