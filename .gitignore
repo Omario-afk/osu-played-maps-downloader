@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.pyc
+
+# User settings — never commit personal values (session cookie, user id, paths)
+.env
+
+# PyInstaller artifacts
+build/
+dist/
+*.spec
