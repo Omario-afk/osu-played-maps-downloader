@@ -122,20 +122,22 @@ class BeatmapDownloader:
     def download_beatmap(self, beatmapset_id, beatmap_name, log):
         """Download one beatmapset. Returns 'downloaded' | 'exists' | 'failed'."""
         try:
-            # Scan every file containing this set id: keep valid archives,
-            # delete any corrupt ones (from earlier bugs/expired cookies),
-            # and skip the download only if at least one valid copy remains.
+            # Scan every file containing this set id (including osu!'s
+            # Songs\failed quarantine folder): keep valid archives, delete
+            # any corrupt ones (from earlier bugs/expired cookies), and skip
+            # the download only if at least one valid copy remains.
             matches = []
-            if os.path.isdir(self.download_dir):
-                matches = [f for f in os.listdir(self.download_dir)
-                           if str(beatmapset_id) in f]
+            for folder in (self.download_dir,
+                           os.path.join(self.download_dir, "failed")):
+                if os.path.isdir(folder):
+                    matches += [os.path.join(folder, f) for f in os.listdir(folder)
+                                if str(beatmapset_id) in f]
             have_valid = False
-            for name in matches:
-                path = os.path.join(self.download_dir, name)
+            for path in matches:
                 if self._is_valid_osz(path):
                     have_valid = True
                 else:
-                    log(f"⚠ Corrupt existing file, removing: {name}")
+                    log(f"⚠ Corrupt existing file, removing: {os.path.basename(path)}")
                     try:
                         os.remove(path)
                     except OSError as e:
@@ -154,14 +156,21 @@ class BeatmapDownloader:
                 url, headers=headers, cookies=self._cookies(),
                 stream=True, allow_redirects=True, timeout=30,
             )
+            if response.status_code == 401:
+                log("✗ 401 Unauthorized — osu! requires a valid osu_session "
+                    "cookie to download maps. Paste it in Settings → "
+                    "OSU_SESSION and click Save.")
+                return "failed"
             if response.status_code != 200:
                 log(f"✗ Failed (status {response.status_code})")
                 return "failed"
 
             ctype = response.headers.get("Content-Type", "")
             if "html" in ctype.lower():
-                log("✗ Got an HTML page instead of a map — your osu_session "
-                    "cookie is probably expired. Refresh it in Settings.")
+                log("✗ Got an HTML page instead of a map — osu! redirected "
+                    "the download to the beatmap page. The mapset may no "
+                    "longer be downloadable, or the osu_session cookie is "
+                    "invalid/expired (re-copy it in Settings).")
                 return "failed"
 
             os.makedirs(self.download_dir, exist_ok=True)
