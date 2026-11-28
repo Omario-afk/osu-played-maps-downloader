@@ -8,8 +8,13 @@ Built with Python + tkinter. Ships as a single-file exe — no Python install ne
 ## Features
 
 - Fetches the full most-played history (paginated until there's nothing left)
-- **Skips maps you already have** — matches by beatmapset ID in the Songs folder, so re-runs are instant
-- **Validates every download** — rejects HTML pages and truncated files, and automatically replaces corrupt `.osz` files it finds (including in osu!'s `Songs\failed` quarantine folder)
+- **Skips maps you already have** — matches by beatmapset ID in the Songs folder, so re-runs are instant.
+  Both layouts count as "already have it": the extracted map **folder** osu! creates
+  (`<id> <artist> - <title>/`) and a valid `.osz` archive
+- **Validates every download** — checks the payload itself (a `.osz` must start with `PK`, the ZIP signature), so an HTML page can never be saved as a map even if the server mislabels its content type. Writes to a `.part` sidecar and only renames it on success, so a stopped or dropped run leaves nothing broken behind
+- **Names the real cause when a download fails** — tells a signed-out / expired `osu_session` apart from a mapset that is genuinely no longer downloadable
+- **Self-heals corrupt files** — automatically replaces corrupt `.osz` files it finds, including in osu!'s `Songs\Failed` quarantine folder
+- Downloads each set **once** — the history ranks individual difficulties, so one set can appear several times
 - 1-second cooldown between actual downloads (stays polite to the server)
 - Live log with per-map status: `↓ downloading` / `✓ saved` / `⊘ already exists` / `✗ failed`
 - Running counters for downloaded / skipped / failed
@@ -21,12 +26,14 @@ Built with Python + tkinter. Ships as a single-file exe — no Python install ne
 The app uses the same public web endpoints the osu! website itself uses:
 
 1. Fetch a page of the player's history:
-   `GET https://osu.ppy.sh/users/<USER_ID>/beatmapsets/most_played?limit=51&offset=<page*50>`
+   `GET https://osu.ppy.sh/users/<USER_ID>/beatmapsets/most_played?limit=51&offset=<page*51>`
+   (the offset advances by the full page size, so no entry is fetched twice)
 2. For each beatmapset, download the map:
    `GET https://osu.ppy.sh/beatmapsets/<id>/download`
-   (sends the `Referer` header too — without it, osu! redirects the download
-   to the beatmap **info page**, which is how "corrupt" `.osz` files that are
-   really HTML pages end up on disk)
+   (sends the `Referer` header too — without it, osu! answers with the beatmap
+   **info page** instead of the file. That page is why the app checks the
+   payload's `PK` signature before accepting a download: an info page is HTML,
+   and HTML must never be saved as a `.osz`)
 3. Save as `<beatmapset_id> <artist> - <title>.osz` (Windows-unsafe chars stripped)
 
 Downloads require being signed in, so the app sends your own `osu_session`
@@ -51,7 +58,8 @@ Application → Cookies → `osu.ppy.sh` → copy the `osu_session` value.
 ## Run
 
 - **Release exe** (recommended): grab `osuMapsDownloader.exe` from the
-  [Releases](releases) page and run it. No Python required.
+  [Releases](https://github.com/Omario-afk/osu-played-maps-downloader/releases)
+  page and run it. No Python required.
 - **From source:**
   ```
   pip install -r requirements.txt

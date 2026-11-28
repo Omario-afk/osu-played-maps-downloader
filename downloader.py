@@ -91,9 +91,16 @@ class BeatmapDownloader:
 
     # -- osu API -----------------------------------------------------------
 
+    # Number of entries fetched per history page.
+    PAGE_SIZE = 51
+
     def get_beatmaps(self, page_number):
         """Fetch one page of most-played beatmaps. Raises on HTTP errors."""
-        params = {"limit": 51, "offset": page_number * 50}
+        # The offset must advance by the FULL page size. Stepping by less
+        # (the old offset=page*50 with limit=51) makes the boundary entry
+        # come back on two consecutive pages, so it gets handled twice.
+        params = {"limit": self.PAGE_SIZE,
+                  "offset": page_number * self.PAGE_SIZE}
         url = self.base_url.replace("USER_ID", self.user_id or "")
         response = requests.get(url, params=params, timeout=30)
         response.raise_for_status()
@@ -113,36 +120,108 @@ class BeatmapDownloader:
             return False
 
     @staticmethod
+    def _entry_set_id(name):
+        """Return the beatmapset id encoded in a Songs entry name, or None.
+
+        osu! extracts a downloaded .osz into a directory named
+        "<id> <artist> - <title>", and this downloader saves files as
+        "<id> <artist> - <title>.osz", so the id is always the first
+        whitespace-delimited token. Matching that whole token — instead of
+        searching for the id as a substring — keeps set 141 from matching a
+        "1414 ..." or "Station Earth 141 ..." entry.
+        """
+        stem = name[:-4] if name.lower().endswith(".osz") else name
+        token = stem.split(" ", 1)[0].strip()
+        return token if token.isdigit() else None
+
+    def _find_existing(self, beatmapset_id, log):
+        """Look for copies of a beatmapset already present in Songs.
+
+        Returns (have_valid, corrupt_paths).
+
+        An imported map shows up as a DIRECTORY (osu! extracts the .osz and
+        keeps the difficulty files inside), so directories must never be
+        treated as corrupt files. A directory only counts as a valid copy
+        when it actually holds a .osu difficulty file; an empty one is an
+        incomplete import that we leave untouched and re-download.
+        """
+        have_valid = False
+        corrupt = []
+        target = str(beatmapset_id)
+
+        for folder in (self.download_dir,
+                       os.path.join(self.download_dir, "failed")):
+            if not os.path.isdir(folder):
+                continue
+            for name in os.listdir(folder):
+                # A .part is this app's own in-flight sidecar, not a map.
+                if name.lower().endswith(".part"):
+                    continue
+                if self._entry_set_id(name) != target:
+                    continue
+                path = os.path.join(folder, name)
+                if os.path.isdir(path):
+                    if any(f.lower().endswith(".osu")
+                           for f in os.listdir(path)):
+                        have_valid = True
+                    else:
+                        log(f"⚠ Incomplete map folder (no .osu inside), "
+                            f"will re-download: {name}")
+                    continue
+                if self._is_valid_osz(path):
+                    have_valid = True
+                else:
+                    corrupt.append(path)
+
+        return have_valid, corrupt
+
+    @staticmethod
     def _discard(path):
         try:
             os.remove(path)
         except OSError:
             pass
 
+    @staticmethod
+    def _junk_payload_message(head):
+        """Explain what the server sent instead of a map, from the payload.
+
+        The Content-Type header is not trustworthy on its own: an expired
+        cookie can make osu! serve the beatmap info page with a generic
+        content type, and that page used to get written to disk as a broken
+        .osz. The payload itself is the reliable signal.
+        """
+        text = head.decode("utf-8", "replace").lower()
+        if "<!doctype" in text or "<html" in text:
+            if "sign in" in text or "guest" in text or "log in" in text:
+                return ("✗ osu! returned the beatmap info page (signed out) instead "
+                        "of the map — the osu_session cookie is missing or expired. "
+                        "Re-copy it in Settings → OSU_SESSION, then re-run.")
+            return ("✗ osu! returned an HTML page instead of the map — the mapset "
+                    "may no longer be downloadable. Nothing was saved.")
+        return ("✗ Server sent something that isn't a map archive — discarded, "
+                "no file was written.")
+
     def download_beatmap(self, beatmapset_id, beatmap_name, log):
         """Download one beatmapset. Returns 'downloaded' | 'exists' | 'failed'."""
         try:
-            # Scan every file containing this set id (including osu!'s
-            # Songs\failed quarantine folder): keep valid archives, delete
-            # any corrupt ones (from earlier bugs/expired cookies), and skip
-            # the download only if at least one valid copy remains.
-            matches = []
-            for folder in (self.download_dir,
-                           os.path.join(self.download_dir, "failed")):
-                if os.path.isdir(folder):
-                    matches += [os.path.join(folder, f) for f in os.listdir(folder)
-                                if str(beatmapset_id) in f]
-            have_valid = False
-            for path in matches:
-                if self._is_valid_osz(path):
-                    have_valid = True
-                else:
-                    log(f"⚠ Corrupt existing file, removing: {os.path.basename(path)}")
-                    try:
-                        os.remove(path)
-                    except OSError as e:
-                        log(f"✗ Could not delete corrupt file: {e}")
-                        return "failed"
+            # Look for a copy we already have, including in osu!'s
+            # Songs\failed quarantine folder: keep valid archives and
+            # imported map folders, delete corrupt ones (HTML pages or
+            # truncated downloads left by earlier bugs/expired cookies), and
+            # skip the download only if at least one valid copy remains.
+            have_valid, corrupt_paths = self._find_existing(beatmapset_id, log)
+
+            for path in corrupt_paths:
+                log(f"⚠ Corrupt existing file, removing: {os.path.basename(path)}")
+                try:
+                    os.remove(path)
+                except OSError as e:
+                    # Not fatal: the fresh download overwrites the target
+                    # path anyway, and a stale leftover in Songs\failed is
+                    # harmless.
+                    log(f"⚠ Could not delete corrupt file: {e}")
+
             if have_valid:
                 log(f"⊘ {beatmap_name}  [Already exists]")
                 return "exists"
@@ -152,57 +231,96 @@ class BeatmapDownloader:
 
             headers = dict(self.headers)
             headers["Referer"] = f"https://osu.ppy.sh/beatmapsets/{beatmapset_id}"
-            response = requests.get(
-                url, headers=headers, cookies=self._cookies(),
-                stream=True, allow_redirects=True, timeout=30,
-            )
-            if response.status_code == 401:
-                log("✗ 401 Unauthorized — osu! requires a valid osu_session "
-                    "cookie to download maps. Paste it in Settings → "
-                    "OSU_SESSION and click Save.")
-                return "failed"
-            if response.status_code != 200:
-                log(f"✗ Failed (status {response.status_code})")
-                return "failed"
-
-            ctype = response.headers.get("Content-Type", "")
-            if "html" in ctype.lower():
-                log("✗ Got an HTML page instead of a map — osu! redirected "
-                    "the download to the beatmap page. The mapset may no "
-                    "longer be downloadable, or the osu_session cookie is "
-                    "invalid/expired (re-copy it in Settings).")
-                return "failed"
 
             os.makedirs(self.download_dir, exist_ok=True)
             safe_name = sanitize_filename(beatmap_name)
             filepath = os.path.join(self.download_dir, f"{beatmapset_id} {safe_name}.osz")
+            # Write to a .part sidecar and only rename on success, so a run
+            # that is stopped, crashes, or drops mid-transfer can never leave
+            # a broken .osz behind for osu! to choke on.
+            part = filepath + ".part"
 
-            with open(filepath, "wb") as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-
-            # validate: expected size (when the server sends it) + real archive
-            expected = response.headers.get("Content-Length")
-            actual = os.path.getsize(filepath)
-            if expected:
-                try:
-                    if actual != int(expected):
-                        log(f"✗ Size mismatch ({actual} of {expected} bytes) — "
-                            "truncated download, discarded")
-                        self._discard(filepath)
+            try:
+                with requests.get(
+                    url, headers=headers, cookies=self._cookies(),
+                    stream=True, allow_redirects=True, timeout=30,
+                ) as response:
+                    if response.status_code == 401:
+                        log("✗ 401 Unauthorized — osu! requires a valid osu_session "
+                            "cookie to download maps. Paste it in Settings → "
+                            "OSU_SESSION and click Save.")
                         return "failed"
-                except ValueError:
-                    pass
+                    if response.status_code != 200:
+                        log(f"✗ Failed (status {response.status_code})")
+                        return "failed"
 
-            if not self._is_valid_osz(filepath):
-                log("✗ Downloaded file is not a valid map archive — discarded")
-                self._discard(filepath)
-                return "failed"
+                    ctype = response.headers.get("Content-Type", "")
+                    if "html" in ctype.lower():
+                        log("✗ Got an HTML page instead of a map — osu! sent the "
+                            "beatmap info page. The osu_session cookie is missing or "
+                            "expired (re-copy it in Settings), or the mapset is no "
+                            "longer downloadable. Nothing was saved.")
+                        return "failed"
 
-            size_mb = os.path.getsize(filepath) / (1024 * 1024)
-            log(f"✓ Saved {os.path.basename(filepath)}  ({size_mb:.2f} MB)")
-            return "downloaded"
+                    # A .osz is a ZIP, so the first bytes must be "PK". Probe
+                    # the payload before trusting it, then stream the rest.
+                    head = b""
+                    verified = False
+                    with open(part, "wb") as f:
+                        for chunk in response.iter_content(chunk_size=8192):
+                            if not chunk:
+                                continue
+                            if not verified:
+                                head += chunk
+                                if len(head) < 4:
+                                    continue
+                                if not head.startswith(b"PK"):
+                                    log(self._junk_payload_message(head))
+                                    return "failed"
+                                f.write(head)
+                                verified = True
+                                continue
+                            f.write(chunk)
+
+                    if not verified:
+                        log(self._junk_payload_message(head)
+                            if head else
+                            "✗ Server sent an empty response — discarded.")
+                        return "failed"
+
+                # validate: expected size (when the server sends it) + real archive
+                # Content-Length describes the bytes on the wire, so it only
+                # matches what we decoded when the body was not compressed.
+                # Comparing against a gzip-encoded length would throw away a
+                # perfectly good map.
+                encoding = (response.headers.get("Content-Encoding", "") or "").lower()
+                expected = None if encoding not in ("", "identity") \
+                    else response.headers.get("Content-Length")
+                actual = os.path.getsize(part)
+                if expected:
+                    try:
+                        if actual != int(expected):
+                            log(f"✗ Size mismatch ({actual} of {expected} bytes) — "
+                                "truncated download, discarded")
+                            return "failed"
+                    except ValueError:
+                        pass
+
+                if not self._is_valid_osz(part):
+                    log("✗ Downloaded file is not a valid map archive — discarded")
+                    return "failed"
+
+                os.replace(part, filepath)
+                size_mb = os.path.getsize(filepath) / (1024 * 1024)
+                log(f"✓ Saved {os.path.basename(filepath)}  ({size_mb:.2f} MB)")
+                return "downloaded"
+
+            finally:
+                # Always sweep the sidecar: success renamed it away, and every
+                # failure path (including a mid-stream exception) leaves
+                # nothing behind.
+                if os.path.exists(part):
+                    self._discard(part)
 
         except Exception as e:
             log(f"✗ Error: {e}")
@@ -224,6 +342,7 @@ class BeatmapDownloader:
             return self.stats
 
         page = 0
+        seen_sets = set()
 
         while not self._stop.is_set():
             log(f"—— Fetching page {page} ...")
@@ -244,6 +363,13 @@ class BeatmapDownloader:
 
                 beatmapset_id = item["beatmap"]["beatmapset_id"]
                 beatmap_name = f"{item['beatmapset']['artist']} - {item['beatmapset']['title']}"
+
+                # The history ranks individual difficulties, so one set can
+                # show up several times. A set is downloaded once, not once
+                # per difficulty.
+                if beatmapset_id in seen_sets:
+                    continue
+                seen_sets.add(beatmapset_id)
 
                 result = self.download_beatmap(beatmapset_id, beatmap_name, log)
                 if result == "downloaded":
